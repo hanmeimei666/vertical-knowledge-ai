@@ -139,7 +139,7 @@ class Readiness(Platform):
         return self._register(id_, source)
 
     def register_local_source(self, id_, staged_name, metadata):
-        """Trusted operator interface for the next phase, disabled in all shipped launchers."""
+        """Register an independent copy of a staged file in an operator workspace."""
         from readiness_media import SUFFIXES
         if not self.authorized_local_intake:
             raise PermissionError('Authorized local intake is disabled for this workspace')
@@ -157,10 +157,15 @@ class Readiness(Platform):
         directory = raw / uuid.uuid4().hex
         directory.mkdir()
         copy = directory / ('original' + path.suffix.lower())
-        shutil.copyfile(path, copy)
-        return self._register(id_, dict(metadata, imported_at=now(), mode='authorized-local',
-                                        path=copy.relative_to(self.root).as_posix(), sha256=sha256(copy),
-                                        version=prior['body']['version'] + 1 if prior else 1))
+        try:
+            shutil.copyfile(path, copy)
+            return self._register(id_, dict(metadata, imported_at=now(), mode='authorized-local',
+                                            path=copy.relative_to(self.root).as_posix(), sha256=sha256(copy),
+                                            version=prior['body']['version'] + 1 if prior else 1))
+        except Exception:
+            copy.unlink(missing_ok=True)
+            directory.rmdir()
+            raise
 
     def _register(self, id_, source):
         path = self.path(source)
@@ -228,6 +233,10 @@ class Readiness(Platform):
         return source
 
     def evidence_span(self, ref, purpose='retrieve'):
+        if (not isinstance(ref, dict) or type(ref.get('revision')) is not int or 'locator' not in ref
+                or ref.get('layer', 'machine') not in ('machine', 'human')
+                or any(not isinstance(ref.get(key), str) or not ref[key] for key in ('source', 'extraction', 'segment'))):
+            raise ValueError('Invalid source reference')
         source = self.authorize(ref['source'], 'retrieve', purpose, revision=ref['revision'])
         kind = 'ParseRevision' if ref.get('layer', 'machine') == 'machine' else 'SpanCorrection'
         event = self.record(kind, ref['extraction'])
