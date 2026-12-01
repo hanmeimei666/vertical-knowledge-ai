@@ -10,7 +10,7 @@ from urllib import error, request
 from urllib.parse import urlsplit
 
 from pipeline import digest, now, tokens
-from readiness_store import timestamp
+from readiness_store import timestamp, unit_search_text
 
 ALIASES = {'amber': 'gold', 'azure': 'blue', 'emerald': 'green', 'crimson': 'red',
            'pathway': 'sequence', 'workshop': 'classroom'}
@@ -227,7 +227,7 @@ def search(app, query='', filters=None, *, mode='AND', purpose='retrieve', metho
                 continue
             rows[row['id']] = {'knowledge': u, 'version': row['revision'], 'review_state': row['state'],
                                'references': u['references'], 'relations': []}
-            corpus[row['id']] = ' '.join([u['title'], u['statement'], *(s['extracted_content'] for s in spans)])
+            corpus[row['id']] = unit_search_text(u, (s['extracted_content'] for s in spans))
             revisions[row['id']] = row['revision']
 
     scores = lexical(query, corpus)

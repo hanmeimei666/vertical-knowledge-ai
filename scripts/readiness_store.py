@@ -20,6 +20,28 @@ DEFAULT_SENSITIVITY_POLICY = {
 }
 STATES = {'pending_review', 'admitted', 'quarantined', 'rejected', 'revoked', 'expired'}
 SOURCE_FIELDS = {'title', 'provider', 'source_type', 'owner', 'sensitivity', 'created_at'}
+EVIDENCE_LEVELS = ('full_text', 'abstract_only', 'indexed_only', 'internal_standard', 'synthetic')
+TEACHING_TEXT_FIELDS = ('teaching_application', 'limits')
+TEACHING_LIST_FIELDS = ('equipment', 'regressions', 'progressions', 'stop_criteria')
+TEACHING_FIELDS = {*TEACHING_TEXT_FIELDS, *TEACHING_LIST_FIELDS, 'evidence_level'}
+
+
+def unit_search_text(unit, span_texts):
+    return ' '.join([unit['title'], unit['statement'],
+                     *(unit.get(key, '') for key in TEACHING_TEXT_FIELDS),
+                     *(item for key in TEACHING_LIST_FIELDS for item in unit.get(key, [])),
+                     *span_texts])
+
+
+def validate_teaching_fields(unit):
+    for key in TEACHING_TEXT_FIELDS:
+        if key in unit and (not isinstance(unit[key], str) or len(unit[key]) > 2000):
+            raise ValueError(f'{key} must be text of at most 2000 characters')
+    if 'evidence_level' in unit and unit['evidence_level'] not in EVIDENCE_LEVELS:
+        raise ValueError('Invalid evidence_level')
+    for key in TEACHING_LIST_FIELDS:
+        if key in unit and (not isinstance(unit[key], list) or not all(isinstance(v, str) for v in unit[key])):
+            raise ValueError(f'{key} must be a list of strings')
 
 
 def sha256(path):
@@ -227,16 +249,14 @@ class Readiness(Platform):
             if not unit or unit['state'] not in {'approved', 'review_pending'}:
                 return
             u = unit['body']
-            parts = [u['title'], u['statement']]
             if span_texts is None:
+                span_texts = []
                 for ref in u['references']:
                     try:
-                        parts.append(self.evidence_span(ref)['extracted_content'])
+                        span_texts.append(self.evidence_span(ref)['extracted_content'])
                     except (PermissionError, ValueError, OSError):
                         pass
-            else:
-                parts.extend(span_texts)
-            doc_tokens = ' '.join(sorted(tokens(' '.join(parts))))
+            doc_tokens = ' '.join(sorted(tokens(unit_search_text(u, span_texts))))
             self.db.execute('INSERT INTO unit_fts(unit_id, content) VALUES(?, ?)', (unit_id, doc_tokens))
 
     def rebuild_fts(self):
@@ -253,13 +273,14 @@ class Readiness(Platform):
 
     def save_unit(self, unit):
         required = {'id', 'title', 'statement', 'facets', 'references', 'objectives', 'prerequisites', 'risks'}
-        if (set(unit) - (required | {'valid_until', 'trace', 'training_units', 'claim_key', 'claim_value'})
+        if (set(unit) - (required | TEACHING_FIELDS | {'valid_until', 'trace', 'training_units', 'claim_key', 'claim_value'})
                 or not required <= unit.keys() or not unit['references']
                 or any(not isinstance(unit[k], list) for k in ('objectives', 'prerequisites', 'risks'))
                 or not isinstance(unit['facets'], dict)
                 or any(not isinstance(v, list) or not all(isinstance(x, str) for x in v) for v in unit['facets'].values())
                 or any(not isinstance(unit[k], str) or not unit[k].strip() for k in ('id', 'title', 'statement'))):
             raise ValueError('Invalid candidate knowledge unit')
+        validate_teaching_fields(unit)
         if unit.get('valid_until'):
             timestamp(unit['valid_until'])
         span_texts = [self.evidence_span(ref)['extracted_content'] for ref in unit['references']]
@@ -268,8 +289,10 @@ class Readiness(Platform):
         return rev
 
     def draft_unit_from_span(self, unit_id, ref, *, title, statement=None, facets,
-                             objectives=None, prerequisites=None, risks=None):
+                             objectives=None, prerequisites=None, risks=None, **teaching_fields):
         """Create a review_pending candidate KnowledgeUnit anchored to a verified span."""
+        if teaching_fields.keys() - TEACHING_FIELDS:
+            raise ValueError('Unknown teaching field')
         span = self.evidence_span(ref)
         draft_statement = (statement or span['extracted_content']).strip()
         if not draft_statement:
@@ -283,6 +306,7 @@ class Readiness(Platform):
             'prerequisites': list(prerequisites or []),
             'risks': list(risks or []),
             'references': [ref],
+            **teaching_fields,
         }
         self.save_unit(unit)
         return self.record('ReadinessUnit', unit_id)
@@ -319,6 +343,10 @@ class Readiness(Platform):
         if any(not r or r['state'] not in {'approved', 'review_pending'} for r in originals):
             raise ValueError('Merge input unavailable')
         references = {repr(sorted(x.items())): x for r in originals for x in r['body']['references']}
+        target = dict(target)
+        for key in TEACHING_LIST_FIELDS:
+            if key not in target and any(key in row['body'] for row in originals):
+                target[key] = list(dict.fromkeys(item for row in originals for item in row['body'].get(key, [])))
         self.save_unit(dict(target, references=list(references.values()), trace=members))
         for id_ in dict.fromkeys(members):
             self.relate(target['id'], 'supersedes', id_)
