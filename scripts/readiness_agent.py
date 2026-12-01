@@ -9,13 +9,14 @@ import uuid
 
 from pipeline import digest, encode, inside, load, now
 from platform_tools import _worker
+from readiness_export import export_docx, export_pptx
 from readiness_media import run_media
-from readiness_model import SyntheticModel, validate_plan
+from readiness_model import PHASE_GUIDANCE, SESSION_LISTS, TEMPLATE_KINDS, TEMPLATE_LABELS, SyntheticModel, validate_plan
 from readiness_retrieval import search
 from readiness_store import sha256, timestamp
 
 TRACKS = Path(__file__).resolve().parents[1] / 'config/course_tracks.json'
-FILES = {'lesson.md', 'lesson.html', 'lesson.json', 'activity.html', 'timeline.json', 'clip.mp4'}
+FILES = {'lesson.md', 'lesson.html', 'lesson.json', 'activity.html', 'lesson.docx', 'slides.pptx', 'timeline.json', 'clip.mp4'}
 
 
 def check_domain_rules(query, rules):
@@ -59,12 +60,14 @@ def provider_plan(payload):
 
 
 def request_contract(request, *, max_clip_ms=60_000):
-    if not isinstance(request, dict) or set(request) - {'track', 'query', 'timeline'}:
+    if not isinstance(request, dict) or set(request) - {'track', 'query', 'timeline', 'template_kind'}:
         raise ValueError('Invalid production request fields')
     tracks = load(TRACKS)
-    if (request.get('track') not in tracks or not isinstance(request.get('query'), str)
+    if (not isinstance(request.get('track'), str) or request['track'] not in tracks or not isinstance(request.get('query'), str)
             or not 1 <= len(request['query'].strip()) <= 2000):
         raise ValueError('A known track and query are required')
+    if 'template_kind' in request and request['template_kind'] not in TEMPLATE_KINDS:
+        raise ValueError('Unknown lesson template')
     timeline = request.get('timeline', [])
     if not isinstance(timeline, list) or len(timeline) > 8:
         raise ValueError('Timeline requires at most eight clips')
@@ -125,7 +128,119 @@ def render_media(app, directory, timeline):
 
 def lesson_html(title, body):
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{escape(title)}</title><style>body{{font:17px/1.7 system-ui;max-width:54rem;margin:3rem auto;padding:0 1.3rem;color:#203032;background:#f7faf8}} details,section{{padding:1rem;border:1px solid #b5c7c1;margin:1rem 0;border-radius:.5rem}} code{{overflow-wrap:anywhere}} button,input{{font:inherit}} .notice{{background:#fff8eb;border-color:#d4a756}} </style></head><body>{body}</body></html>"""
+<title>{escape(title)}</title><style>
+body{{font:17px/1.7 system-ui;max-width:54rem;margin:3rem auto;padding:0 1.3rem;color:#203032;background:#f7faf8}}
+details,section{{padding:1rem;border:1px solid #b5c7c1;margin:1rem 0;border-radius:.5rem}}
+code,td{{overflow-wrap:anywhere}} button,input{{font:inherit}} .notice{{background:#fff8eb;border-color:#d4a756}}
+table{{width:100%;border-collapse:collapse}} th,td{{padding:.45rem;border-bottom:1px solid #b5c7c1;text-align:left;vertical-align:top}}
+label{{display:block}} .critical{{color:#983825;font-weight:700}}
+@media print{{@page{{margin:16mm}} body{{margin:0;padding:0;color:#000;background:white;font-size:11pt}} h2{{break-after:avoid}} tr{{break-inside:avoid}} button{{display:none}}}}
+</style></head><body>{body}</body></html>"""
+
+
+def document_blocks(blueprint, entries, limitations):
+    yield {'heading': '安全边界与使用限制', 'warning': True,
+           'items': ['教学草稿须经专业复核后使用。', *limitations, *blueprint.get('safety_notes', [])]}
+    yield {'heading': '教学任务与证据限制',
+           'items': [*blueprint['objectives'], *blueprint.get('evidence_notes', [])]}
+    meta = blueprint.get('session_meta', {})
+    readiness = [*blueprint.get('prerequisites', [])]
+    readiness.extend(f'{label}｜{item}' for key, label in SESSION_LISTS.items() for item in meta.get(key, []))
+    if readiness:
+        yield {'heading': '先修、器材与安全检查', 'items': readiness}
+    if blueprint.get('case_profiles'):
+        yield {'heading': '虚拟分层案例', 'headers': ['案例', '档案', '调整任务'],
+               'rows': [[c[k] for k in ('label', 'profile', 'adjustment')] for c in blueprint['case_profiles']]}
+    elapsed = 0
+    for phase in blueprint.get('phases', []):
+        end = elapsed + phase['duration_minutes']
+        items = list(phase['activities'])
+        items.extend(f'{label}｜{item}' for key, label in PHASE_GUIDANCE.items() for item in phase.get(key, []))
+        items.append('依据单元｜' + ', '.join(phase['unit_ids']))
+        yield {'heading': f"教学流程安排 · {elapsed}–{end} 分钟 · {phase['name']}", 'items': items}
+        elapsed = end
+    if blueprint.get('rubric'):
+        yield {'heading': '观察量表', 'headers': ['维度', '可观察证据', '需补做', '安全关键'],
+               'rows': [[r['dimension'], r['observable_evidence'], r['remediation'],
+                         '是' if r['safety_critical'] else '—'] for r in blueprint['rubric']]}
+    yield {'heading': '互动练习', 'items': [blueprint['interaction']['prompt'],
+                                       *(e['prompt'] for e in blueprint.get('exercises', []))]}
+    if blueprint.get('citations'):
+        yield {'heading': '关键结论溯源', 'items': [f"{c['claim']} [{c['unit_id']}]" for c in blueprint['citations']]}
+    rows = []
+    for entry in entries:
+        unit = entry['knowledge']
+        refs = [f"{r['source']} v{r['revision']} · {r['extraction']} / {r['segment']}"
+                f" · {r.get('layer', 'machine')} · {encode(r['locator'])}" for r in entry['references']]
+        rows.append([f"{unit['id']} · {unit['title']} · v{entry['version']}",
+                     '原文证据归纳｜' + unit['statement'],
+                     ' / '.join(v for v in (unit.get('evidence_level'), unit.get('limits')) if v) or '待核验',
+                     '\n'.join(refs)])
+    yield {'heading': '知识与原文坐标回查', 'headers': ['知识单元', '证据陈述', '核验层级与限制', '来源坐标'], 'rows': rows}
+
+
+def html_block(block):
+    title = f"<h2>{escape(block['heading'])}</h2>"
+    items = ''.join(f'<li>{escape(item)}</li>' for item in block.get('items', []))
+    table = ''
+    if 'headers' in block:
+        heads = ''.join(f'<th scope="col">{escape(v)}</th>' for v in block['headers'])
+        rows = ''.join('<tr>' + ''.join(f'<td>{escape(v)}</td>' for v in row) + '</tr>' for row in block['rows'])
+        table = f'<table><thead><tr>{heads}</tr></thead><tbody>{rows}</tbody></table>'
+    return f'<section class="{"notice" if block.get("warning") else "lesson-section"}">{title}' + (f'<ul>{items}</ul>' if items else '') + table + '</section>'
+
+
+def render_activity(blueprint, evidence):
+    exercise = blueprint['interaction']
+    quizzes = []
+    for idx, ex in enumerate(blueprint.get('exercises', []), 1):
+        if ex['type'] == 'single_choice':
+            control = ''.join(f'<label><input type="radio" name="ex-{idx}" value="{escape(v)}" required> {escape(v)}</label>'
+                              for v in ex['options'])
+        else:
+            control = '<label>答案 <input required></label>'
+        quizzes.append(
+            f'<form class="quiz" data-type="{ex["type"]}" data-answer="{escape(ex["answer"])}" '
+            f'data-feedback="{escape(ex["feedback"])}"><p>{escape(ex["prompt"])}</p>'
+            f'{control}<button>检查</button><p class="quiz-status" role="status"></p></form>'
+        )
+    rubric = blueprint.get('rubric', [])
+    checklist = ''
+    if rubric:
+        rows = ''.join(
+            f'<li><label class="{"critical" if r["safety_critical"] else ""}"><input type="checkbox" '
+            f'data-remediation="{escape(r["remediation"])}" data-critical="{str(r["safety_critical"]).lower()}"> '
+            f'{escape(r["dimension"])} · {escape(r["observable_evidence"])}</label></li>' for r in rubric)
+        checklist = (f'<section id="rubric-checklist"><h2>观察量表自检</h2><p>勾选已通过的项目。</p><ul>{rows}</ul>'
+                     '<ul id="remediation" aria-live="polite"></ul></section>')
+    sources = ''.join(f'<details><summary>{escape(row[0])}</summary><p>{escape(row[1])}</p>'
+                      f'<p>{escape(row[2])}</p><code>{escape(row[-1])}</code></details>'
+                      for row in evidence['rows'])
+    return f"""<section aria-labelledby="practice"><h2 id="practice">结构练习</h2>
+<p>{escape(exercise["prompt"])}</p><form data-answer="{escape(exercise["answer"])}" data-feedback="{escape(exercise["feedback"])}"><label>答案 <input required></label> <button>检查</button></form><p role="status"></p>{''.join(quizzes)}</section>
+{checklist}<section><h2>原文证据坐标</h2>{sources}</section>
+<script>
+document.querySelectorAll('form[data-answer]').forEach(form=>form.addEventListener('submit',event=>{{
+  event.preventDefault();
+  const answer=form.querySelector(form.dataset.type==='single_choice'?'input:checked':'input');
+  const status=form.querySelector('[role=status]')||form.nextElementSibling;
+  status.textContent=answer&&answer.value.trim().toLowerCase()===form.dataset.answer.toLowerCase()?form.dataset.feedback:'再试一次';
+}}));
+const checklist=document.querySelector('#rubric-checklist');
+if(checklist){{
+  const output=document.querySelector('#remediation');
+  function update(){{
+    output.replaceChildren(...Array.from(checklist.querySelectorAll('input:not(:checked)'),input=>{{
+      const row=document.createElement('li'),critical=input.dataset.critical==='true';
+      row.classList.toggle('critical',critical);
+      row.textContent=(critical?'安全关键项 · ':'需补做 · ')+input.dataset.remediation;
+      return row;
+    }}));
+  }}
+  checklist.addEventListener('change',update);
+  update();
+}}
+</script>"""
 
 
 def render_documents(directory, run, review_status, timeline, *, limitations=()):
@@ -134,78 +249,37 @@ def render_documents(directory, run, review_status, timeline, *, limitations=())
     by_id = {e['knowledge']['id']: e for e in steps['evidence']['entries']}
     entries = [by_id[id_] for id_ in blueprint['units']]
     mode = run['request']['input_mode']
-    title = blueprint['course']['title'] + (' | Synthetic' if mode == 'synthetic' else ' | Local authorized input')
-    planner = blueprint.get('model_provider', 'legacy-provider-unrecorded')
-    plain = [f'# {title}', f'Run {run["id"]} · {review_status}', f'Planner: {planner} · input mode: {mode}']
-
-    safety_items = list(blueprint.get('safety_notes', [])) + list(limitations or [])
-    safety_html = ''
-    if safety_items:
-        plain += ['## 安全边界与使用限制', *(f'- {s}' for s in safety_items)]
-        safety_html = ('<section class="notice"><h2>安全边界与使用限制</h2><ul>'
-                       + ''.join(f'<li>{escape(s)}</li>' for s in safety_items) + '</ul></section>')
-
-    phases_html = ''
-    if blueprint.get('phases'):
-        plain.append('## 教学流程安排')
-        phase_cards = []
-        for phase in blueprint['phases']:
-            cues = phase.get('coaching_cues', [])
-            plain.append(f"### {phase['name']}（{phase['duration_minutes']} 分钟）")
-            plain.extend(f'- {act}' for act in phase['activities'])
-            if cues:
-                plain.append('要点: ' + '；'.join(cues))
-            plain.append('依据单元: ' + ', '.join(phase['unit_ids']))
-            cues_html = ('<p><strong>执教要点：</strong>' + escape('；'.join(cues)) + '</p>') if cues else ''
-            phase_cards.append(
-                f"<section><h3>{escape(phase['name'])}（{phase['duration_minutes']} 分钟）</h3>"
-                f"<ul>{''.join(f'<li>{escape(a)}</li>' for a in phase['activities'])}</ul>"
-                f"{cues_html}<p><code>依据单元: {escape(', '.join(phase['unit_ids']))}</code></p></section>"
-            )
-        phases_html = ''.join(phase_cards)
-
-    blocks = []
-    for e in entries:
-        unit = e['knowledge']
-        refs = [f"{r['source']} v{r['revision']} · {encode(r['locator'])}" for r in e['references']]
-        label = f"{unit['title']} · v{e['version']} · {e['review_state']}"
-        plain += ['## ' + escape(label), escape(unit['statement']), 'Evidence: ' + escape(' / '.join(refs))]
-        blocks.append(f'<details><summary>{escape(label)}</summary><p>{escape(unit["statement"])}</p><code>{escape(" / ".join(refs))}</code></details>')
-
-    citations_html = ''
-    if blueprint.get('citations'):
-        plain += ['## 关键结论溯源', *(f"- {c['claim']} [{c['unit_id']}]" for c in blueprint['citations'])]
-        citations_html = ('<section><h2>关键结论溯源</h2><ul>'
-                          + ''.join(f"<li>{escape(c['claim'])} <code>[{escape(c['unit_id'])}]</code></li>" for c in blueprint['citations'])
-                          + '</ul></section>')
-
-    shell = f'<header><h1>{escape(title)}</h1><p>Run {escape(run["id"])} · {escape(review_status)}</p><p>Planner: {escape(planner)} · input mode: {escape(mode)}</p></header>'
-    sections = safety_html + phases_html + ''.join(blocks) + citations_html
-    exercise = blueprint['interaction']
-    extra_exercises = ''
-    for idx, ex in enumerate(blueprint.get('exercises', []), 1):
-        if ex['type'] == 'single_choice':
-            opts = ''.join(f'<label><input type="radio" name="ex-{idx}" value="{escape(o, quote=True)}" required> {escape(o)}</label><br>' for o in ex.get('options', []))
-            control = opts
-        else:
-            control = '<label>答案 <input required></label>'
-        extra_exercises += (
-            f'<form class="quiz" data-type="{escape(ex["type"])}" data-answer="{escape(ex["answer"], quote=True)}" '
-            f'data-feedback="{escape(ex["feedback"], quote=True)}"><p><strong>练习 {idx}：</strong>{escape(ex["prompt"])}</p>'
-            f'{control} <button>检查</button><p class="quiz-status" role="status"></p></form>'
-        )
-
-    activity = f"""<section aria-labelledby="practice"><h2 id="practice">结构练习</h2>
-<p>{escape(exercise["prompt"])}</p><form data-answer="{escape(exercise["answer"],quote=True)}" data-feedback="{escape(exercise["feedback"],quote=True)}"><label>答案 <input required></label> <button>检查</button></form><p role="status"></p>{extra_exercises}</section>
-<script>const form=document.querySelector('form:not(.quiz)');form.addEventListener('submit',function(e){{e.preventDefault();const correct=form.querySelector('input').value.trim().toLowerCase()===form.dataset.answer.toLowerCase();document.querySelector('[role=status]').textContent=correct?form.dataset.feedback:'再试一次';}});
-document.querySelectorAll('form.quiz').forEach(function(qf){{qf.addEventListener('submit',function(e){{e.preventDefault();const picked=qf.dataset.type==='single_choice'?(qf.querySelector('input:checked')||{{value:''}}).value:qf.querySelector('input').value;const ok=picked.trim().toLowerCase()===qf.dataset.answer.toLowerCase();qf.querySelector('.quiz-status').textContent=ok?qf.dataset.feedback:'再试一次';}});}});</script>"""
-    modules = ''.join(f'<li>{escape(m)}</li>' for m in blueprint['course']['modules'])
+    kind = blueprint.get('template_kind', blueprint['course'].get('default_template', 'coach_training'))
+    title = blueprint['course']['title'] + ' · ' + TEMPLATE_LABELS[kind]
+    summary = [f"Run {run['id']} · {review_status}", f"Planner: {blueprint.get('model_provider', 'legacy-provider-unrecorded')}",
+               f"Input: {'Synthetic' if mode == 'synthetic' else 'Local authorized input'}"]
+    if meta := blueprint.get('session_meta'):
+        summary.append(f"{meta['duration_minutes']} 分钟 · {meta['target_audience']} · 训练人群 {meta['training_population']}")
+    blocks = list(document_blocks(blueprint, entries, limitations))
+    plain = [f'# {escape(title)}', *map(escape, summary)]
+    deck = [{'title': title, 'items': summary}]
+    for block in blocks:
+        plain.extend(['## ' + escape(block['heading']), *(f'- {escape(item)}' for item in block.get('items', []))])
+        slide_items = list(block.get('items', []))
+        if 'headers' in block:
+            def md_row(row):
+                return '| ' + ' | '.join(escape(v).replace('|', '&#124;').replace('\n', '<br>') for v in row) + ' |'
+            plain.append('\n'.join([md_row(block['headers']), md_row(['---'] * len(block['headers'])),
+                                    *(md_row(row) for row in block['rows'])]))
+            for row in block['rows']:
+                slide_items.extend(f'{label}｜{value}' for label, value in zip(block['headers'], row))
+        deck.append({'title': block['heading'], 'items': slide_items, 'warning': block.get('warning', False)})
+    shell = f'<header><h1>{escape(title)}</h1>' + ''.join(f'<p>{escape(v)}</p>' for v in summary) + '</header>'
     (directory / 'lesson.md').write_text('\n\n'.join(plain) + '\n', encoding='utf8')
-    (directory / 'lesson.html').write_text(lesson_html(title, shell + sections), encoding='utf8')
-    (directory / 'activity.html').write_text(lesson_html(title, shell + '<ol>' + modules + '</ol>' + sections + activity), encoding='utf8')
-    (directory / 'lesson.json').write_text(encode(dict(run=run['id'], mode=mode, review_state=review_status,
-                                                       limitations=list(limitations or []),
-                                                       evidence=steps['evidence'], blueprint=blueprint, timeline=timeline)) + '\n', encoding='utf8')
+    (directory / 'lesson.html').write_text(lesson_html(title, shell + ''.join(map(html_block, blocks))), encoding='utf8')
+    content = ''.join(html_block(b) for b in blocks[:-1] if b['heading'] != '互动练习')
+    activity = render_activity(blueprint, blocks[-1])
+    (directory / 'activity.html').write_text(lesson_html(title, shell + content + activity), encoding='utf8')
+    model = dict(run=run['id'], mode=mode, review_state=review_status, template_kind=kind, limitations=list(limitations),
+                 evidence=steps['evidence'], blueprint=blueprint, timeline=timeline)
+    (directory / 'lesson.json').write_text(encode(model) + '\n', encoding='utf8')
+    export_docx(directory / 'lesson.docx', {'title': title, 'summary': summary, 'blocks': blocks})
+    export_pptx(directory / 'slides.pptx', deck)
 
 
 def ensure_current(app, run, *, public=False):
@@ -309,9 +383,16 @@ def produce(app, request, key, *, provider=None, retry=False, timeout=20):
                     for ref in e['references']:
                         app.authorize(ref['source'], 'external_model_processing', revision=ref['revision'])
             allowed = {'documents', 'interactive'} | ({'media'} if steps['timeline'] else set())
-            plan = validate_plan(invoke_model(active_provider, request, steps['evidence'], timeout),
+            template_kind = request.get('template_kind', course['default_template'])
+            model_request = dict(request, template_kind=template_kind)
+            if type(active_provider) is SyntheticModel:
+                model_request['course'] = course
+            plan = validate_plan(invoke_model(active_provider, model_request, steps['evidence'], timeout),
                                  steps['evidence'], allowed)
-            steps['blueprint'] = dict(plan, course=course, synthetic=full_request['input_mode'] == 'synthetic',
+            if plan.get('template_kind', template_kind) != template_kind:
+                raise ValueError('Planner returned the wrong lesson template')
+            steps['blueprint'] = dict(plan, course=course, template_kind=template_kind,
+                                      synthetic=full_request['input_mode'] == 'synthetic',
                                       model_provider=type(active_provider).__name__,
                                       source_evidence=steps['evidence']['id'])
             run.update(state='blueprint_ready', error=None)

@@ -3,6 +3,9 @@
     "title": "青少年体能训练",
     "learner": "educator",
     "training_population": "youth",
+    "default_template": "coach_training",
+    "supported_templates": ["coach_training", "youth_session"],
+    "track_extensions": ["发育阶段与负荷调节", "动作降阶与进阶"],
     "modules": [
       "资料导航",
       "证据定位",
@@ -13,6 +16,9 @@
     "title": "青少年运动康复与防护",
     "learner": "educator",
     "training_population": "youth",
+    "default_template": "coach_training",
+    "supported_templates": ["coach_training", "youth_session"],
+    "track_extensions": ["红旗筛查与转介边界", "安全恢复阶段"],
     "modules": [
       "资料导航",
       "边界与复核",
@@ -23,6 +29,9 @@
     "title": "足球青训",
     "learner": "coach",
     "training_population": "youth",
+    "default_template": "youth_session",
+    "supported_templates": ["coach_training", "youth_session"],
+    "track_extensions": ["场地轮站组织", "技战术衔接与无球安全"],
     "modules": [
       "资料导航",
       "素材与证据",

@@ -1,9 +1,12 @@
 """Code-generated dataset, benchmark queries and the three course templates."""
 from pathlib import Path
 import shutil
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 from pipeline import ROOT, load
 from readiness_agent import artifact, produce
+from readiness_media import check_archive
 from readiness_parse import parse, span_ref
 from readiness_retrieval import search
 from readiness_store import Readiness, sha256
@@ -168,14 +171,20 @@ def demo_run(root,optional=False):
             run = produce(app,request,'demo-'+track)
             runs.append(run)
             if run['state']=='draft_ready':
-                expected = {'lesson.md','lesson.html','lesson.json','activity.html'}
+                expected = {'lesson.md','lesson.html','lesson.json','activity.html','lesson.docx','slides.pptx'}
                 if request.get('timeline'):
                     expected |= {'clip.mp4','timeline.json'}
                 if set(run['steps']['artifacts'])!=expected:
                     raise ValueError('Incomplete artifact contract for '+track)
                 for name, contract in run['steps']['artifacts'].items():
-                    if sha256(artifact(app,run['id'],name))!=contract['sha256']:
+                    path = artifact(app,run['id'],name)
+                    if sha256(path)!=contract['sha256']:
                         raise ValueError('Artifact hash mismatch for '+name)
+                    if path.suffix in {'.docx', '.pptx'}:
+                        check_archive(path)
+                        with ZipFile(path) as archive:
+                            for member in archive.namelist():
+                                ET.fromstring(archive.read(member))
         if optional:
             mov = next(row for row in data['parsed'] if row['id']=='media-mov')['result']
             subtitles = next(part for part in mov['parts'] if part['stage']=='asr')['segments']
