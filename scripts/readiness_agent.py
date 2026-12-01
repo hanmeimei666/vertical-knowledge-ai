@@ -211,7 +211,7 @@ def render_activity(blueprint, evidence):
             f'<li><label class="{"critical" if r["safety_critical"] else ""}"><input type="checkbox" '
             f'data-remediation="{escape(r["remediation"])}" data-critical="{str(r["safety_critical"]).lower()}"> '
             f'{escape(r["dimension"])} · {escape(r["observable_evidence"])}</label></li>' for r in rubric)
-        checklist = (f'<section id="rubric-checklist"><h2>观察量表自检</h2><p>勾选已通过的项目。</p><ul>{rows}</ul>'
+        checklist = (f'<section id="rubric-checklist"><h2>观察量表自检</h2><p>勾选未通过的项目，查看需补做的内容。</p><ul>{rows}</ul>'
                      '<ul id="remediation" aria-live="polite"></ul></section>')
     sources = ''.join(f'<details><summary>{escape(row[0])}</summary><p>{escape(row[1])}</p>'
                       f'<p>{escape(row[2])}</p><code>{escape(row[-1])}</code></details>'
@@ -230,7 +230,7 @@ const checklist=document.querySelector('#rubric-checklist');
 if(checklist){{
   const output=document.querySelector('#remediation');
   function update(){{
-    output.replaceChildren(...Array.from(checklist.querySelectorAll('input:not(:checked)'),input=>{{
+    output.replaceChildren(...Array.from(checklist.querySelectorAll('input:checked'),input=>{{
       const row=document.createElement('li'),critical=input.dataset.critical==='true';
       row.classList.toggle('critical',critical);
       row.textContent=(critical?'安全关键项 · ':'需补做 · ')+input.dataset.remediation;

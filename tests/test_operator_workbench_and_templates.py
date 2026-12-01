@@ -271,7 +271,8 @@ class OperatorWorkbenchTests(unittest.TestCase):
                             else:
                                 self.assertIn('cx="12192000" cy="6858000"', archive.read('ppt/presentation.xml').decode('utf-8'))
                     elif name == 'activity.html':
-                        for marker in ('data-answer="locator"', 'rubric-checklist', 'data-critical="true"', '<details>', 'single_choice'):
+                        for marker in ('data-answer="locator"', 'rubric-checklist', '勾选未通过的项目',
+                                       'data-critical="true"', '<details>', 'single_choice'):
                             self.assertIn(marker, data.decode('utf-8'))
                     elif name == 'lesson.json':
                         self.assertEqual(json.loads(data)['template_kind'], kind)
